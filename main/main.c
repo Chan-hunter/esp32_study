@@ -29,5 +29,5 @@ void app_main(void)
     led_init();         /* 初始化 LED 相关 GPIO */
     ble_init();         /* 初始化并启动 NimBLE BLE 协议栈 */
 
-    // ws2812_rgb_led_init();
+    ws2812_rgb_led_init();   /* 初始化 WS2812 RGB LED（GPIO48） */
 }

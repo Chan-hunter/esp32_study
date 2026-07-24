@@ -8,6 +8,9 @@
 #include "nimble/nimble_port_freertos.h" /* NimBLE 与 FreeRTOS 的适配接口 */
 #include "services/gap/ble_svc_gap.h"    /* GAP 服务接口 */
 #include "services/gatt/ble_svc_gatt.h"  /* GATT 服务接口 */
+#include "ws2812_rgb_led.h"             /* WS2812 RGB LED 控制接口 */
+#include "freertos/queue.h"             /* FreeRTOS 队列，异步处理灯效命令 */
+#include "freertos/task.h"              /* FreeRTOS 任务，创建灯效处理任务 */
 
 #define TAG "NimBLE-Demo"                /* 日志标签 */
 #define DEVICE_NAME "ESP32S3-NimBLE"     /* BLE 广播设备名 */
@@ -15,11 +18,75 @@ static bool ble_adv_active = false ;     /* 广播是否处于活动状态标志
 static uint16_t rx_value_handler;        /* 写特征（0xFF01）的属性句柄，用于在回调中识别写入对象 */
 static uint16_t tx_value_handler;        /* 读/通知特征（0xFF02）的属性句柄，用于在回调中识别读取对象 */
 
+/* ========== RGB LED 控制命令定义 ========== */
+/*
+ * 手机通过 BLE 写特征（0xFF01）发送命令，第 0 字节为命令码：
+ *   0x01  R   G   B                     设置 RGB 颜色（4 字节）
+ *   0x02                                关灯（1 字节）
+ *   0x03  R   G   B   count  iLo  iHi   闪烁（7 字节，interval 毫秒，小端 2 字节）
+ *   0x04  R   G   B   dLo    dHi        呼吸灯（6 字节，duration 毫秒，小端 2 字节）
+ *   0x05  dLo dHi  speed                彩虹（4 字节，duration 秒，小端 2 字节）
+ */
+typedef enum {
+    LED_CMD_SET_COLOR = 0x01,            /* 设置 RGB 纯色 */
+    LED_CMD_OFF       = 0x02,            /* 关灯 */
+    LED_CMD_BLINK     = 0x03,            /* 闪烁 */
+    LED_CMD_BREATHE   = 0x04,            /* 呼吸灯 */
+    LED_CMD_RAINBOW   = 0x05,            /* 彩虹渐变 */
+} led_cmd_type_t;
+
+/* LED 命令结构体，通过队列传递给灯效任务 */
+typedef struct {
+    led_cmd_type_t cmd;                  /* 命令码 */
+    led_color_t    color;                /* RGB 颜色 */
+    int            param1;               /* 闪烁次数 / 彩虹持续秒数 */
+    int            param2;               /* 闪烁间隔ms / 彩虹速度 */
+    int            param3;               /* 呼吸周期ms */
+} led_cmd_t;
+
+static QueueHandle_t s_led_cmd_queue = NULL;  /* LED 命令队列 */
+
+/**
+ * @brief LED 灯效处理任务
+ *
+ * 从命令队列中取出命令并执行。灯效函数（闪烁/呼吸/彩虹）为阻塞操作，
+ * 放在独立任务中执行，避免阻塞 NimBLE 主机任务。
+ * @param arg 任务参数（未使用）
+ */
+static void led_effect_task(void *arg)
+{
+    led_cmd_t cmd;
+    while (1) {
+        /* 阻塞等待队列中的命令 */
+        xQueueReceive(s_led_cmd_queue, &cmd, portMAX_DELAY);
+
+        switch (cmd.cmd) {
+            case LED_CMD_SET_COLOR:                  /* 设置纯色 */
+                ws2812_rgb_led_set_color(cmd.color);
+                break;
+            case LED_CMD_OFF:                        /* 关灯 */
+                ws2812_rgb_led_off();
+                break;
+            case LED_CMD_BLINK:                      /* 闪烁 */
+                ws2812_rgb_led_effect_blink(cmd.color, cmd.param1, cmd.param2);
+                break;
+            case LED_CMD_BREATHE:                    /* 呼吸灯 */
+                ws2812_rgb_led_effect_breathe(cmd.color, cmd.param3);
+                break;
+            case LED_CMD_RAINBOW:                    /* 彩虹渐变 */
+                ws2812_rgb_led_effect_rainbow(cmd.param1, cmd.param2);
+                break;
+            default:
+                break;
+        }
+    }
+}
+
 /**
  * @brief GATT 访问事件回调
  *
  * 当手机对特征值进行读/写操作时由协议栈调用。
- * - 写 0xFF01：根据收到的字节控制 GPIO38/39 电平（0x00 灭 / 0x01 亮）；
+ * - 写 0xFF01：解析 RGB 控制命令（设置颜色/关灯/闪烁/呼吸/彩虹），放入队列异步执行；
  * - 读 0xFF02：返回字符串 "HELLO" 给手机。
  *
  * @param conn_handle 连接句柄
@@ -28,31 +95,64 @@ static uint16_t tx_value_handler;        /* 读/通知特征（0xFF02）的属�
  * @param arg         用户自定义参数（未使用）
  * @return 0 表示成功
  */
-static int gatt_event_handler(uint16_t conn_handle, uint16_t attr_handle,   /* 回调函数定义：参数依次为连接句柄、属性句柄 */
-                               struct ble_gatt_access_ctxt *ctxt, void *arg) /* 访问上下文指针与用户参数 */
+static int gatt_event_handler(uint16_t conn_handle, uint16_t attr_handle,
+                               struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     if(ctxt->op == BLE_GATT_ACCESS_OP_WRITE_CHR)    /* 判断是否为写特征操作 */
     {
         /* 写操作：判断是否为接收特征的属性句柄 */
         if(attr_handle == rx_value_handler)          /* 当前属性句柄是否为 0xFF01 写特征 */
         {
-            /* 第 0 字节控制 GPIO38：0x00 熄灭，0x01 点亮 */
-            if(ctxt->om->om_data[0] == 0x00)        /* 收到数据第 0 字节为 0x00 */
-            {
-                gpio_set_level(GPIO_NUM_38,1);       /* GPIO38 输出高电平，LED 熄灭 */
-            }
-            else if(ctxt->om->om_data[0] == 0x01)   /* 收到数据第 0 字节为 0x01 */
-            {
-                gpio_set_level(GPIO_NUM_38,0);       /* GPIO38 输出低电平，LED 点亮 */
-            }
-            /* 第 1 字节控制 GPIO39：0x00 熄灭，0x01 点亮 */
-            if(ctxt->om->om_data[1] == 0x00)        /* 收到数据第 1 字节为 0x00 */
-            {
-                gpio_set_level(GPIO_NUM_39,1);       /* GPIO39 输出高电平，LED 熄灭 */
-            }
-            else if(ctxt->om->om_data[1] == 0x01)   /* 收到数据第 1 字节为 0x01 */
-            {
-                gpio_set_level(GPIO_NUM_39,0);       /* GPIO39 输出低电平，LED 点亮 */
+            uint8_t *data = ctxt->om->om_data;       /* 获取写入数据指针 */
+            uint16_t len  = OS_MBUF_PKTLEN(ctxt->om);/* 获取写入数据总长度 */
+
+            if (len < 1) return 0;                   /* 数据为空则忽略 */
+
+            led_cmd_t cmd = {0};
+            cmd.cmd = (led_cmd_type_t)data[0];       /* 第 0 字节为命令码 */
+
+            switch (cmd.cmd) {
+                case LED_CMD_SET_COLOR:              /* [0x01, R, G, B] */
+                    if (len >= 4) {
+                        cmd.color = (led_color_t){ data[1], data[2], data[3] };
+                        xQueueSend(s_led_cmd_queue, &cmd, 0);
+                        ESP_LOGI(TAG, "颜色 R=%d G=%d B=%d", data[1], data[2], data[3]);
+                    }
+                    break;
+                case LED_CMD_OFF:                    /* [0x02] */
+                    xQueueSend(s_led_cmd_queue, &cmd, 0);
+                    ESP_LOGI(TAG, "关灯");
+                    break;
+                case LED_CMD_BLINK:                  /* [0x03, R, G, B, count, iLo, iHi] */
+                    if (len >= 7) {
+                        cmd.color  = (led_color_t){ data[1], data[2], data[3] };
+                        cmd.param1 = data[4];                         /* 闪烁次数 */
+                        cmd.param2 = data[5] | (data[6] << 8);       /* 间隔ms（小端） */
+                        xQueueSend(s_led_cmd_queue, &cmd, 0);
+                        ESP_LOGI(TAG, "闪烁 R=%d G=%d B=%d 次=%d 间隔=%dms",
+                                 data[1], data[2], data[3], cmd.param1, cmd.param2);
+                    }
+                    break;
+                case LED_CMD_BREATHE:                /* [0x04, R, G, B, dLo, dHi] */
+                    if (len >= 6) {
+                        cmd.color  = (led_color_t){ data[1], data[2], data[3] };
+                        cmd.param3 = data[4] | (data[5] << 8);       /* 周期ms（小端） */
+                        xQueueSend(s_led_cmd_queue, &cmd, 0);
+                        ESP_LOGI(TAG, "呼吸灯 R=%d G=%d B=%d 周期=%dms",
+                                 data[1], data[2], data[3], cmd.param3);
+                    }
+                    break;
+                case LED_CMD_RAINBOW:                /* [0x05, dLo, dHi, speed] */
+                    if (len >= 4) {
+                        cmd.param1 = data[1] | (data[2] << 8);       /* 持续秒数（小端） */
+                        cmd.param2 = data[3];                         /* 速度 */
+                        xQueueSend(s_led_cmd_queue, &cmd, 0);
+                        ESP_LOGI(TAG, "彩虹 持续=%ds 速度=%d", cmd.param1, cmd.param2);
+                    }
+                    break;
+                default:
+                    ESP_LOGW(TAG, "未知命令: 0x%02X", data[0]);
+                    break;
             }
         }
     }
@@ -228,6 +328,10 @@ void ble_init(void)                                  /* BLE 初始化函数定�
     ble_gatts_add_svcs(gatt_svcs);      /* 注册自定义 GATT 服务表 */
 
     ble_hs_cfg.sync_cb = on_sync;       /* 注册协议栈同步回调，同步后自动广播 */
+
+    /* 创建 LED 命令队列（容量 8 条）并启动灯效处理任务 */
+    s_led_cmd_queue = xQueueCreate(8, sizeof(led_cmd_t));
+    xTaskCreate(led_effect_task, "led_effect", 4096, NULL, 5, NULL);
 
     nimble_port_freertos_init(host_task);   /* 在 FreeRTOS 上启动 NimBLE 主机任务 */
 }
